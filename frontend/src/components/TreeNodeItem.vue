@@ -91,7 +91,7 @@ function onDrop(e: DragEvent) {
 }
 
 function onClick(e: MouseEvent) {
-  selectById(props.node.id, e.ctrlKey || e.metaKey || e.shiftKey);
+  selectById(props.node.id, e.ctrlKey || e.metaKey || e.shiftKey, true);
 }
 
 function onEye(e: MouseEvent) {

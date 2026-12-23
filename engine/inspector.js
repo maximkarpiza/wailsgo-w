@@ -256,7 +256,7 @@
       selectedList.push(selected);
   }
 
-  function sendSelected() {
+  function sendSelected(user) {
     connectedSelected();
     if (!selected) {
       selectedList = [];
@@ -266,7 +266,7 @@
       return studioId(el);
     });
     post("selectedMulti", { ids: ids });
-    post("selected", { element: collectInfo(selected) });
+    post("selected", { element: collectInfo(selected), user: !!user });
   }
 
   // ---- overlay ----
@@ -591,7 +591,7 @@
 
   // ---- selection ----
 
-  function select(el, additive) {
+  function select(el, additive, user) {
     if (!el || el.nodeType !== 1 || isOwn(el)) return;
     if (additive) {
       var idx = selectedList.indexOf(el);
@@ -609,7 +609,7 @@
     }
     lastSelectedId = selected ? studioId(selected) : null;
     refreshBoxes();
-    sendSelected();
+    sendSelected(!!user);
   }
 
   function clearSelection() {
@@ -1151,7 +1151,7 @@
       var el = dragCandidate.el;
       dragCandidate = null;
       var additive = e.ctrlKey || e.metaKey || e.shiftKey;
-      select(el, additive);
+      select(el, additive, true);
     }
   }
 
@@ -1176,7 +1176,7 @@
     e.stopImmediatePropagation();
     var t = e.target;
     if (t && t.nodeType === 1) {
-      select(t, false);
+      select(t, false, true);
       startInlineEdit(t);
     }
   }
@@ -1192,7 +1192,7 @@
     e.stopImmediatePropagation();
     var t = e.target;
     if (t && t.nodeType === 1) {
-      if (selectedList.indexOf(t) < 0) select(t, false);
+      if (selectedList.indexOf(t) < 0) select(t, false, true);
       showContextMenu(selected || t, e.clientX, e.clientY);
     }
   }
@@ -2177,6 +2177,11 @@
         if (!el3) return respond(d.requestId, false, null, "Элемент не выбран");
         return respond(d.requestId, true, matchingRules(el3));
       }
+      if (d.type === "getElementInfo") {
+        var el4 = resolve(d.id);
+        if (!el4) return respond(d.requestId, false, null, "Элемент не найден");
+        return respond(d.requestId, true, collectInfo(el4));
+      }
       if (d.type === "runAudits") {
         return respond(d.requestId, true, runAudits());
       }
@@ -2193,6 +2198,7 @@
       d.type === "getSelector" ||
       d.type === "querySelectorAll" ||
       d.type === "getMatchingRules" ||
+      d.type === "getElementInfo" ||
       d.type === "runAudits" ||
       d.type === "previewSnapshot" ||
       d.type === "previewClick" ||

@@ -1,7 +1,17 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref, watch } from "vue";
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  reactive,
+  ref,
+  watch,
+} from "vue";
 import Icon from "./Icon.vue";
 import InfoTip from "./InfoTip.vue";
+import type { ElementInfo } from "../types";
+import type { AIMessage, AIMessageRef } from "../store";
 import {
   state,
   AI_SKILLS,
@@ -21,6 +31,8 @@ import {
   selectAIChat,
   newAIChat,
   deleteAIChat,
+  selectById,
+  fileFromId,
 } from "../store";
 
 const PROVIDERS = [
@@ -62,7 +74,20 @@ const showKey = ref(false);
 const manualKey = ref(false);
 const draft = ref("");
 const messagesEl = ref<HTMLElement | null>(null);
-const inputEl = ref<HTMLTextAreaElement | null>(null);
+const editorEl = ref<HTMLElement | null>(null);
+const composerArmed = ref(false);
+const editorFocused = ref(false);
+
+const refMeta = new Map<string, AIMessageRef>();
+let lastRange: Range | null = null;
+let pendingArmTimer = 0;
+
+const hasDraft = computed(() => draft.value.trim().length > 0);
+const placeholderText = computed(() =>
+  configured.value
+    ? "Попросите ИИ изменить интерфейс… (Enter — отправить, Shift+Enter — перенос)"
+    : "Сначала настройте ИИ (ключ и модель)",
+);
 
 const providerInfo = computed(
   () => PROVIDERS.find((p) => p.id === form.provider) || PROVIDERS[0],
@@ -178,11 +203,378 @@ async function loadModels() {
   });
 }
 
+function clipMentionText(s: string, max = 28): string {
+  const t = s.replace(/\s+/g, " ").trim();
+  return t.length > max ? t.slice(0, max - 1) + "…" : t;
+}
+
+function elementMentionLabel(el: ElementInfo): string {
+  let base = el.tag || "element";
+  if (el.id && !el.id.startsWith("u:")) base += "#" + el.id;
+  else if (el.classes?.length) base += "." + el.classes[0];
+  let text = (el.text || "").replace(/\s+/g, " ").trim();
+  if (!text) {
+    const a = el.attrs || {};
+    text = String(
+      a["aria-label"] || a["title"] || a["placeholder"] || a["alt"] || "",
+    ).trim();
+  }
+  return "<" + base + ">" + (text ? " «" + clipMentionText(text) + "»" : "");
+}
+
+function makeMentionEl(ref: AIMessageRef): HTMLElement {
+  const chip = document.createElement("span");
+  chip.className = "ai-mention";
+  chip.contentEditable = "false";
+  chip.dataset.refId = ref.id;
+  chip.title = ref.label + (ref.file ? " — " + ref.file : "");
+  const ico = document.createElement("span");
+  ico.className = "ai-mention-ico";
+  ico.textContent = "◈";
+  const label = document.createElement("span");
+  label.className = "ai-mention-label";
+  label.textContent = ref.label;
+  const x = document.createElement("button");
+  x.type = "button";
+  x.className = "ai-mention-x";
+  x.tabIndex = -1;
+  x.textContent = "×";
+  x.title = "Убрать ссылку";
+  chip.append(ico, label, x);
+  return chip;
+}
+
+function serializeEditor(): { text: string; refs: AIMessageRef[] } {
+  const root = editorEl.value;
+  if (!root) return { text: draft.value, refs: [] };
+  const refs: AIMessageRef[] = [];
+  const seen = new Set<string>();
+  let out = "";
+  const walk = (node: Node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      out += (node as Text).nodeValue || "";
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const el = node as HTMLElement;
+    if (el.classList.contains("ai-mention")) {
+      const id = el.dataset.refId || "";
+      if (!id) return;
+      const meta = refMeta.get(id) || {
+        id,
+        label: (el.textContent || id).replace(/×$/, "").trim(),
+        tag: "",
+      };
+      if (!seen.has(id)) {
+        seen.add(id);
+        refs.push(meta);
+      }
+      out += `[[el:${id}]]`;
+      return;
+    }
+    if (el.tagName === "BR") {
+      out += "\n";
+      return;
+    }
+    const block = el.tagName === "DIV" || el.tagName === "P";
+    if (block && out && !out.endsWith("\n")) out += "\n";
+    el.childNodes.forEach(walk);
+    if (block && out && !out.endsWith("\n")) out += "\n";
+  };
+  root.childNodes.forEach(walk);
+  return { text: out.replace(/\n{3,}/g, "\n\n"), refs };
+}
+
+function syncDraft() {
+  const t = serializeEditor().text;
+  draft.value = t.trim() ? t : "";
+}
+
+function captureCaret() {
+  const root = editorEl.value;
+  if (!root) return;
+  const sel = window.getSelection();
+  if (!sel || !sel.rangeCount) return;
+  const r = sel.getRangeAt(0);
+  if (!root.contains(r.startContainer) || !root.contains(r.endContainer))
+    return;
+  lastRange = r.cloneRange();
+}
+
+function placeCaretAfter(node: Node) {
+  const sel = window.getSelection();
+  if (!sel) return;
+  const r = document.createRange();
+  r.setStartAfter(node);
+  r.collapse(true);
+  sel.removeAllRanges();
+  sel.addRange(r);
+  lastRange = r.cloneRange();
+}
+
+function insertPlainText(text: string) {
+  const root = editorEl.value;
+  if (!root) return;
+  const liveSel = window.getSelection();
+  const liveRange =
+    liveSel &&
+    liveSel.rangeCount &&
+    root.contains(liveSel.getRangeAt(0).startContainer)
+      ? liveSel.getRangeAt(0).cloneRange()
+      : null;
+  const savedRange =
+    !liveRange && lastRange && root.contains(lastRange.startContainer)
+      ? lastRange.cloneRange()
+      : null;
+  root.focus();
+  const sel = window.getSelection();
+  if (!sel) return;
+  let range: Range;
+  if (liveRange) {
+    range = liveRange;
+  } else if (savedRange) {
+    range = savedRange;
+  } else {
+    range = document.createRange();
+    range.selectNodeContents(root);
+    range.collapse(false);
+  }
+  range.deleteContents();
+  const node = document.createTextNode(text);
+  range.insertNode(node);
+  const after = document.createRange();
+  after.setStart(node, node.length);
+  after.collapse(true);
+  sel.removeAllRanges();
+  sel.addRange(after);
+  lastRange = after.cloneRange();
+  syncDraft();
+}
+
+function insertMention(el: ElementInfo) {
+  const root = editorEl.value;
+  if (!root || !el || !el.id) return;
+  const id = el.id;
+  const existing = Array.from(
+    root.querySelectorAll<HTMLElement>(".ai-mention"),
+  ).find((c) => c.dataset.refId === id);
+  if (existing) {
+    const next = existing.nextSibling;
+    root.focus();
+    if (next && next.nodeType === Node.TEXT_NODE) {
+      const r = document.createRange();
+      r.setStart(next, (next as Text).length);
+      r.collapse(true);
+      lastRange = r.cloneRange();
+      const sel = window.getSelection();
+      if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(r);
+      }
+    } else {
+      placeCaretAfter(existing);
+    }
+    existing.classList.remove("pulse");
+    void existing.offsetWidth;
+    existing.classList.add("pulse");
+    return;
+  }
+  const ref: AIMessageRef = {
+    id,
+    label: elementMentionLabel(el),
+    tag: el.tag || "",
+    file: id.startsWith("u:") ? undefined : fileFromId(id) || undefined,
+    text:
+      (el.text || "").replace(/\s+/g, " ").trim().slice(0, 200) || undefined,
+  };
+  refMeta.set(id, ref);
+  const savedRange =
+    lastRange && root.contains(lastRange.startContainer)
+      ? lastRange.cloneRange()
+      : null;
+  root.focus();
+  let range: Range;
+  if (savedRange) {
+    range = savedRange;
+  } else {
+    range = document.createRange();
+    range.selectNodeContents(root);
+    range.collapse(false);
+  }
+  range.deleteContents();
+  const frag = document.createDocumentFragment();
+  let beforeChar = "";
+  if (
+    range.startContainer.nodeType === Node.TEXT_NODE &&
+    range.startOffset > 0
+  ) {
+    beforeChar = (range.startContainer.textContent || "").slice(
+      range.startOffset - 1,
+      range.startOffset,
+    );
+  }
+  if (beforeChar && !/\s/.test(beforeChar)) {
+    frag.appendChild(document.createTextNode(" "));
+  }
+  const chip = makeMentionEl(ref);
+  frag.appendChild(chip);
+  const trail = document.createTextNode(" ");
+  frag.appendChild(trail);
+  range.insertNode(frag);
+  const after = document.createRange();
+  after.setStart(trail, trail.length);
+  after.collapse(true);
+  const sel = window.getSelection();
+  if (sel) {
+    sel.removeAllRanges();
+    sel.addRange(after);
+  }
+  lastRange = after.cloneRange();
+  chip.classList.add("pulse");
+  syncDraft();
+  root.scrollTop = root.scrollHeight;
+}
+
+function removeMentionChip(chip: HTMLElement) {
+  const root = editorEl.value;
+  if (!root) return;
+  const parent = chip.parentNode;
+  const next = chip.nextSibling;
+  chip.remove();
+  if (parent) {
+    const sel = window.getSelection();
+    if (sel) {
+      const r = document.createRange();
+      if (next && parent.contains(next)) {
+        r.setStart(next, 0);
+      } else {
+        r.selectNodeContents(root);
+        r.collapse(false);
+      }
+      r.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(r);
+      lastRange = r.cloneRange();
+    }
+  }
+  root.focus();
+  syncDraft();
+}
+
+function mentionAdjacent(dir: "back" | "forward"): HTMLElement | null {
+  const root = editorEl.value;
+  if (!root) return null;
+  const sel = window.getSelection();
+  if (!sel || !sel.rangeCount || !sel.isCollapsed) return null;
+  const r = sel.getRangeAt(0);
+  if (!root.contains(r.startContainer)) return null;
+  const sc = r.startContainer;
+  const so = r.startOffset;
+  const isMention = (n: Node | null): n is HTMLElement =>
+    !!n &&
+    n.nodeType === Node.ELEMENT_NODE &&
+    (n as HTMLElement).classList.contains("ai-mention");
+  if (dir === "back") {
+    if (sc.nodeType === Node.TEXT_NODE && so === 0) {
+      const prev = sc.previousSibling;
+      if (isMention(prev)) return prev;
+    } else if (sc === root && so > 0) {
+      const prev = root.childNodes[so - 1];
+      if (isMention(prev)) return prev;
+    }
+  } else if (
+    sc.nodeType === Node.TEXT_NODE &&
+    so === (sc.textContent || "").length
+  ) {
+    const next = sc.nextSibling;
+    if (isMention(next)) return next;
+  } else if (sc === root && so < root.childNodes.length) {
+    const next = root.childNodes[so];
+    if (isMention(next)) return next;
+  }
+  return null;
+}
+
+function onEditorFocus() {
+  composerArmed.value = true;
+  editorFocused.value = true;
+  captureCaret();
+}
+
+function onEditorBlur() {
+  captureCaret();
+  editorFocused.value = false;
+  window.clearTimeout(pendingArmTimer);
+  pendingArmTimer = window.setTimeout(() => {
+    if (editorFocused.value) return;
+    if (draft.value.trim()) return;
+    const ae = document.activeElement as HTMLElement | null;
+    if (ae && ae.tagName === "IFRAME") return;
+    composerArmed.value = false;
+  }, 80);
+}
+
+function onEditorInput() {
+  composerArmed.value = true;
+  captureCaret();
+  syncDraft();
+}
+
+function onEditorKey(e: KeyboardEvent) {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    void send();
+    return;
+  }
+  if (e.key === "Enter" && e.shiftKey) {
+    e.preventDefault();
+    insertPlainText("\n");
+    return;
+  }
+  if (e.key === "Backspace" || e.key === "Delete") {
+    const chip = mentionAdjacent(e.key === "Backspace" ? "back" : "forward");
+    if (chip) {
+      e.preventDefault();
+      removeMentionChip(chip);
+      return;
+    }
+  }
+}
+
+function onEditorPaste(e: ClipboardEvent) {
+  e.preventDefault();
+  const t = e.clipboardData?.getData("text/plain") || "";
+  if (t) insertPlainText(t);
+}
+
+function onEditorClick(e: MouseEvent) {
+  const t = e.target as HTMLElement | null;
+  if (t && t.classList.contains("ai-mention-x")) {
+    e.preventDefault();
+    e.stopPropagation();
+    const chip = t.closest(".ai-mention") as HTMLElement | null;
+    if (chip) removeMentionChip(chip);
+    return;
+  }
+  captureCaret();
+}
+
+function onSelectionChange() {
+  captureCaret();
+}
+
 async function send() {
-  const t = draft.value.trim();
-  if (!t || state.aiStreaming) return;
+  if (state.aiStreaming) return;
+  captureCaret();
+  const { text, refs } = serializeEditor();
+  const content = text.trim();
+  if (!content) return;
+  if (editorEl.value) editorEl.value.innerHTML = "";
+  refMeta.clear();
+  lastRange = null;
   draft.value = "";
-  await sendAIChat(t);
+  await sendAIChat(content, refs);
+  if (editorEl.value) editorEl.value.focus();
   scrollToBottom();
 }
 
@@ -192,12 +584,14 @@ async function quick(text: string) {
   scrollToBottom();
 }
 
-function onInputKey(e: KeyboardEvent) {
-  if (e.key === "Enter" && !e.shiftKey) {
-    e.preventDefault();
-    void send();
-  }
-}
+watch(
+  () => state.selectionSeq,
+  () => {
+    if (!composerArmed.value) return;
+    const el = state.selected;
+    if (el && el.id) insertMention(el);
+  },
+);
 
 function scrollToBottom() {
   void nextTick(() => {
@@ -240,6 +634,40 @@ function renderParts(content: string): Part[] {
   return out;
 }
 
+interface UserSegment {
+  kind: "text" | "mention";
+  text?: string;
+  id?: string;
+  label?: string;
+  ref?: AIMessageRef;
+}
+
+function renderUserSegments(m: AIMessage): UserSegment[] {
+  const refs = new Map((m.refs || []).map((r) => [r.id, r]));
+  const out: UserSegment[] = [];
+  const re = /\[\[el:([^\]]+)\]\]/g;
+  let last = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(m.content))) {
+    if (match.index > last) {
+      out.push({ kind: "text", text: m.content.slice(last, match.index) });
+    }
+    const id = match[1];
+    const ref = refs.get(id);
+    out.push({ kind: "mention", id, label: ref?.label || id, ref });
+    last = match.index + match[0].length;
+  }
+  if (last < m.content.length) {
+    out.push({ kind: "text", text: m.content.slice(last) });
+  }
+  return out;
+}
+
+function selectMention(id?: string) {
+  if (!id || id.startsWith("u:") || !state.session) return;
+  selectById(id);
+}
+
 function useSkill(id: string) {
   state.aiSkill = id;
 }
@@ -268,7 +696,13 @@ onMounted(async () => {
   if (!state.aiConfig) await loadAIConfig();
   syncForm();
   if (!configured.value) state.aiSettingsOpen = true;
+  document.addEventListener("selectionchange", onSelectionChange);
   scrollToBottom();
+});
+
+onBeforeUnmount(() => {
+  document.removeEventListener("selectionchange", onSelectionChange);
+  window.clearTimeout(pendingArmTimer);
 });
 </script>
 
@@ -278,7 +712,7 @@ onMounted(async () => {
       <Icon name="lightbulb" :size="14" class="ai-head-ico" />
       <span class="ai-title">ИИ-ассистент</span>
       <InfoTip
-        text="ИИ помогает улучшать интерфейс: видит выделенный элемент (HTML, стили, правила CSS), стек проекта, экран и окно. Поддерживаются OpenCode Go (подписка — вход через браузер, как в OpenCode) и любой OpenAI-совместимый сервер. Данные входа хранятся локально в %APPDATA%\\WailsGoStudio\\ai.json."
+        text="ИИ помогает улучшать интерфейс: видит выделенный элемент (HTML, стили, правила CSS), стек проекта, экран и окно. Во время набора сообщения клик по элементу в превью или дереве вставляет ссылку на него прямо в текст (можно несколько). Поддерживаются OpenCode Go (подписка — вход через браузер, как в OpenCode) и любой OpenAI-совместимый сервер. Данные входа хранятся локально в %APPDATA%\\WailsGoStudio\\ai.json."
       />
       <span class="spacer"></span>
       <button
@@ -754,12 +1188,32 @@ onMounted(async () => {
             </div>
           </template>
         </div>
-        <template v-for="(p, pi) in renderParts(m.content)" :key="pi">
-          <pre
-            v-if="p.type === 'code'"
-            class="ai-code mono"
-          ><div v-if="p.lang" class="ai-code-lang">{{ p.lang }}</div><code>{{ p.text }}</code></pre>
-          <div v-else class="ai-text">{{ p.text }}</div>
+        <div v-if="m.role === 'user'" class="ai-user-content">
+          <template v-for="(seg, si) in renderUserSegments(m)" :key="si">
+            <span
+              v-if="seg.kind === 'mention'"
+              class="ai-msg-mention"
+              :class="{ clickable: !!seg.id && !seg.id.startsWith('u:') }"
+              :title="
+                (seg.ref?.file ? seg.ref.file + ' — ' : '') +
+                'клик — выделить элемент в превью'
+              "
+              @click="selectMention(seg.id)"
+            >
+              <span class="ai-mention-ico">◈</span
+              ><span class="ai-msg-mention-label">{{ seg.label }}</span>
+            </span>
+            <span v-else class="ai-user-text">{{ seg.text }}</span>
+          </template>
+        </div>
+        <template v-else>
+          <template v-for="(p, pi) in renderParts(m.content)" :key="pi">
+            <pre
+              v-if="p.type === 'code'"
+              class="ai-code mono"
+            ><div v-if="p.lang" class="ai-code-lang">{{ p.lang }}</div><code>{{ p.text }}</code></pre>
+            <div v-else class="ai-text">{{ p.text }}</div>
+          </template>
         </template>
         <div
           v-if="
@@ -777,18 +1231,30 @@ onMounted(async () => {
     </div>
 
     <div class="ai-composer">
-      <textarea
-        ref="inputEl"
-        v-model="draft"
-        class="textarea ai-input"
-        rows="2"
-        :placeholder="
-          configured
-            ? 'Попросите ИИ изменить интерфейс… (Enter — отправить, Shift+Enter — перенос)'
-            : 'Сначала настройте ИИ (ключ и модель)'
-        "
-        @keydown="onInputKey"
-      ></textarea>
+      <div class="ai-editor-wrap">
+        <div
+          ref="editorEl"
+          class="textarea ai-input ai-editor"
+          contenteditable="true"
+          role="textbox"
+          aria-multiline="true"
+          spellcheck="false"
+          @input="onEditorInput"
+          @keydown="onEditorKey"
+          @focus="onEditorFocus"
+          @blur="onEditorBlur"
+          @paste="onEditorPaste"
+          @click="onEditorClick"
+          @mouseup="captureCaret"
+        ></div>
+        <div v-if="draft.length === 0" class="ai-placeholder">
+          {{ placeholderText }}
+        </div>
+      </div>
+      <div v-if="composerArmed" class="ai-mention-hint">
+        <Icon name="lightbulb" :size="10" />
+        Клик по элементу в превью или дереве — вставить ссылку в сообщение
+      </div>
       <div class="row ai-composer-actions">
         <span class="ai-skill-hint">{{ activeSkill.title }}</span>
         <span class="spacer"></span>
@@ -803,7 +1269,7 @@ onMounted(async () => {
         <button
           v-else
           class="btn sm primary"
-          :disabled="!draft.trim()"
+          :disabled="!hasDraft"
           title="Отправить (Enter)"
           @click="send"
         >
@@ -1451,6 +1917,164 @@ onMounted(async () => {
   max-height: 120px;
   font-size: 11.5px;
   resize: vertical;
+}
+
+.ai-editor-wrap {
+  position: relative;
+}
+
+.ai-editor {
+  display: block;
+  height: auto;
+  min-height: 44px;
+  max-height: 120px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  resize: none;
+  cursor: text;
+  line-height: 1.5;
+}
+
+.ai-editor:focus {
+  outline: none;
+}
+
+.ai-placeholder {
+  position: absolute;
+  top: 6px;
+  left: 8px;
+  right: 8px;
+  pointer-events: none;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-faint);
+  white-space: normal;
+}
+
+.ai-mention {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 100%;
+  margin: 0 1px;
+  padding: 0 3px 0 4px;
+  height: 18px;
+  vertical-align: baseline;
+  border-radius: 4px;
+  border: 1px solid rgba(76, 141, 255, 0.45);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10.5px;
+  line-height: 16px;
+  user-select: none;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.ai-mention.pulse {
+  animation: mentionPulse 0.45s ease-out;
+}
+
+@keyframes mentionPulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(76, 141, 255, 0.55);
+  }
+  100% {
+    box-shadow: 0 0 0 5px rgba(76, 141, 255, 0);
+  }
+}
+
+.ai-mention-ico {
+  flex: none;
+  font-size: 8px;
+  line-height: 1;
+  opacity: 0.85;
+}
+
+.ai-mention-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-mention-x {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  line-height: 1;
+  opacity: 0.65;
+  cursor: pointer;
+}
+
+.ai-mention-x:hover {
+  opacity: 1;
+  background: rgba(76, 141, 255, 0.25);
+}
+
+.ai-mention-hint {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  font-size: 10px;
+  line-height: 1.3;
+  color: var(--text-faint);
+}
+
+.ai-mention-hint .icon {
+  color: var(--accent);
+  opacity: 0.8;
+}
+
+.ai-user-content {
+  white-space: pre-wrap;
+  color: var(--text);
+}
+
+.ai-user-text {
+  white-space: pre-wrap;
+}
+
+.ai-msg-mention {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 100%;
+  margin: 0 2px;
+  padding: 0 5px;
+  height: 18px;
+  vertical-align: baseline;
+  border-radius: 4px;
+  border: 1px solid rgba(76, 141, 255, 0.45);
+  background: rgba(76, 141, 255, 0.16);
+  color: var(--accent);
+  font-size: 10.5px;
+  line-height: 16px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.ai-msg-mention.clickable {
+  cursor: pointer;
+}
+
+.ai-msg-mention.clickable:hover {
+  background: rgba(76, 141, 255, 0.28);
+}
+
+.ai-msg-mention-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ai-composer-actions {

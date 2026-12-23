@@ -138,6 +138,7 @@ export const state = reactive({
   displayPromptOpen: false,
   previewHintsOpen: false,
   zoomFitTick: 0,
+  selectionSeq: 0,
   toasts: [] as Toast[],
   lastStatus: "Готово",
   undoDepth: 0,
@@ -273,8 +274,11 @@ export function clearSelectionLocal() {
   state.multiIds = [];
 }
 
-export function selectById(id: string, additive = false) {
+let userSelectPending = 0;
+
+export function selectById(id: string, additive = false, fromUser = false) {
   if (!id) return;
+  if (fromUser) userSelectPending = Date.now();
   if (additive) {
     const cur = state.multiIds.length
       ? [...state.multiIds]
@@ -1050,6 +1054,13 @@ function onPreviewMessage(e: MessageEvent) {
         state.selected = el;
         state.selectedId = el.id || "";
         if (state.multiIds.length <= 1) state.multiIds = el.id ? [el.id] : [];
+        const userInitiated =
+          !!d.user ||
+          (userSelectPending > 0 && Date.now() - userSelectPending < 3000);
+        if (userInitiated) {
+          userSelectPending = 0;
+          state.selectionSeq++;
+        }
       }
       break;
     }
@@ -1845,10 +1856,19 @@ export interface AIChatSession {
   streaming: boolean;
 }
 
+export interface AIMessageRef {
+  id: string;
+  label: string;
+  tag: string;
+  file?: string;
+  text?: string;
+}
+
 export interface AIMessage {
   role: "user" | "assistant";
   content: string;
   error?: boolean;
+  refs?: AIMessageRef[];
 }
 
 export interface AISkill {
@@ -2178,6 +2198,7 @@ function buildAISystemPrompt(
   parts.push(
     "Отвечай по-русски, кратко и по делу. У тебя есть инструменты для работы с файлами проекта: read_file, search_text (есть regex=true), list_files, replace_in_file, multi_edit (несколько точных замен в одном файле за раз), create_file, delete_file, run_command (консольные команды PowerShell: git, npm, go, wails3 и т.п. — неинтерактивно, с таймаутом; cwd по умолчанию корень проекта, 'frontend' или 'src' для фронтенда; НЕ используй его для долгоживущих dev/watch-серверов и интерактивных команд), project_info (структура проекта: окна, сервисы, экраны, CSS-переменные), fetch_url (чтение документации по URL), а для Go — go_outline, go_doc (справка `go doc`), go_build, wails_build, go_vet, go_test, go_fmt, go_bindings. " +
       "В запущенном превью тебе доступны инструменты preview_snapshot (список видимых кнопок, полей, открытых диалогов и карт), preview_click (нажать кнопку/ссылку/вкладку по видимому тексту или CSS-селектору — например, чтобы открыть карту, диалог или панель) и preview_fill (заполнить поле ввода). Используй preview_snapshot перед кликом, если не знаешь точный текст/селектор, и preview_click, когда нужно показать или проверить элемент интерфейса в работающем превью. " +
+      "Пользователь может вставлять в своё сообщение ссылки на элементы (кликом по ним в превью или дереве): в тексте сообщения они заменены на подписи вида [<button#save> «Сохранить»], а ниже приложен блок «УПОМЯНУТЫЕ ЭЛЕМЕНТЫ» с их HTML, стилями, путём в DOM и CSS-правилами. Если в сообщении есть такой блок — это именно те элементы, с которыми нужно работать. " +
       "Работай вдумчиво: сначала осмысли задачу и составь краткий план (что проверить, какие файлы изучить, что изменить, как убедиться в результате), затем действуй. Не спеши и не делай поспешных выводов; если что-то не сходится — разберись до конца. " +
       "Не вызывай инструменты молча: перед каждым шагом (или группой вызовов) пиши пользователю 1–2 коротких предложения по-русски о том, что сейчас делаешь и зачем, а после результата — коротко что выяснилось и каков следующий шаг. " +
       "Когда пользователь просит что-то изменить, исправить или улучшить — реально вноси правки в файлы через инструменты, а не только описывай их: сначала прочитай нужный файл (read_file) или найди место (search_text / go_outline), затем вызови replace_in_file с точным фрагментом (old должен совпадать с файлом посимвольно, включая отступы и кавычки). " +
@@ -2289,6 +2310,18 @@ function loadAIChats() {
               role: m.role,
               content: m.content,
               error: m.error ? true : undefined,
+              refs: Array.isArray(m.refs)
+                ? m.refs
+                    .filter((r: any) => r && r.id && r.label)
+                    .slice(0, 30)
+                    .map((r: any) => ({
+                      id: String(r.id),
+                      label: String(r.label),
+                      tag: String(r.tag || ""),
+                      file: r.file ? String(r.file) : undefined,
+                      text: r.text ? String(r.text) : undefined,
+                    }))
+                : undefined,
             }))
         : [];
       const steps: AIStep[] = Array.isArray(c.steps)
@@ -2386,7 +2419,144 @@ export async function deleteAIChat(id: string) {
   persistAIChats();
 }
 
-export async function sendAIChat(text: string) {
+const MENTION_TOKEN_RE = /\[\[el:([^\]]+)\]\]/g;
+
+export function extractMentionIds(content: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  let m: RegExpExecArray | null;
+  MENTION_TOKEN_RE.lastIndex = 0;
+  while ((m = MENTION_TOKEN_RE.exec(content))) {
+    const id = m[1];
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+export function replaceMentionTokens(
+  content: string,
+  refs?: AIMessageRef[],
+): string {
+  const map = new Map((refs || []).map((r) => [r.id, r.label]));
+  return content.replace(
+    MENTION_TOKEN_RE,
+    (_all, id: string) => "[" + (map.get(id) || id) + "]",
+  );
+}
+
+async function describeReferencedElements(
+  ids: string[],
+  refs: AIMessageRef[],
+  live: boolean,
+): Promise<string> {
+  const metaMap = new Map(refs.map((r) => [r.id, r]));
+  const lines: string[] = [];
+  lines.push(
+    "УПОМЯНУТЫЕ ЭЛЕМЕНТЫ (пользователь явно сослался на них кликом в превью или дереве):",
+  );
+  const shown = ids.slice(0, 10);
+  for (let i = 0; i < shown.length; i++) {
+    const id = shown[i];
+    const meta = metaMap.get(id);
+    let el: ElementInfo | null = null;
+    if (live) {
+      try {
+        el = await requestFromPreview<ElementInfo>(
+          "getElementInfo",
+          { id },
+          1800,
+        );
+      } catch {
+        el = null;
+      }
+    }
+    const label = meta?.label || id;
+    lines.push(
+      `${i + 1}. ${label} (id: ${id}${meta?.file ? `, файл: ${meta.file}` : ""})`,
+    );
+    if (!el) {
+      if (meta?.text) lines.push("   Текст: " + meta.text.slice(0, 300));
+      if (!live) continue;
+      if (!meta) lines.push("   (элемент сейчас недоступен в превью)");
+      continue;
+    }
+    const attrs = Object.entries(el.attrs || {});
+    if (attrs.length) {
+      lines.push(
+        "   Атрибуты: " + attrs.map(([k, v]) => `${k}="${v}"`).join(" "),
+      );
+    }
+    if (el.classes?.length) lines.push("   Классы: " + el.classes.join(" "));
+    if (el.text) lines.push("   Текст: " + el.text.slice(0, 300));
+    if (el.inlineStyle) lines.push("   Inline style: " + el.inlineStyle);
+    const computed = aiComputedSummary(el.styles);
+    if (computed) lines.push("   Вычисленные стили: " + computed);
+    if (el.path?.length)
+      lines.push("   Путь в DOM: " + el.path.map((x) => x.tag).join(" > "));
+    lines.push(
+      `   Размер в превью: ${Math.round(el.rect.width)}×${Math.round(el.rect.height)} px.`,
+    );
+    if (!live) continue;
+    try {
+      const html = await requestFromPreview<string>(
+        "getOuterHTML",
+        { id },
+        1500,
+      );
+      if (typeof html === "string") {
+        lines.push(
+          "   HTML фрагмент:\n```html\n" + html.slice(0, 3500) + "\n```",
+        );
+      }
+    } catch {
+      /* ignore */
+    }
+    try {
+      const rules = await requestFromPreview<
+        {
+          selector: string;
+          media: string;
+          props: { name: string; value: string }[];
+        }[]
+      >("getMatchingRules", { id }, 1800);
+      if (Array.isArray(rules) && rules.length) {
+        lines.push("   Применяющиеся CSS-правила:");
+        for (const r of rules.slice(0, 10)) {
+          lines.push(
+            `     ${r.selector}${r.media ? " (" + r.media + ")" : ""} { ${r.props
+              .slice(0, 12)
+              .map((x) => `${x.name}: ${x.value}`)
+              .join("; ")} }`,
+          );
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  if (ids.length > shown.length) {
+    lines.push(
+      `…и ещё ${ids.length - shown.length} ссылок (показаны первые ${shown.length}).`,
+    );
+  }
+  return lines.join("\n");
+}
+
+async function expandUserMessageForAI(
+  m: AIMessage,
+  live: boolean,
+): Promise<string> {
+  const ids = extractMentionIds(m.content);
+  const text = replaceMentionTokens(m.content, m.refs);
+  if (!ids.length) return text;
+  const section = await describeReferencedElements(ids, m.refs || [], live);
+  return text + "\n\n" + section;
+}
+
+export async function sendAIChat(text: string, refs: AIMessageRef[] = []) {
   const content = text.trim();
   if (!content) return;
   const chat = activeAIChat();
@@ -2401,12 +2571,15 @@ export async function sendAIChat(text: string) {
     return;
   }
   if (!chat.messages.length) {
-    chat.title = content.length > 46 ? content.slice(0, 46) + "…" : content;
+    const titleText = replaceMentionTokens(content, refs);
+    chat.title =
+      titleText.length > 46 ? titleText.slice(0, 46) + "…" : titleText;
   }
   chat.updatedAt = Date.now();
   chat.tools = [];
   chat.steps = [];
-  chat.messages.push({ role: "user", content });
+  const messageRefs = refs.length ? refs : undefined;
+  chat.messages.push({ role: "user", content, refs: messageRefs });
   syncActiveAIChat();
   let contextText = "";
   if (state.aiUseContext && state.selected) {
@@ -2423,9 +2596,20 @@ export async function sendAIChat(text: string) {
     contextText,
     cfg.customPrompt,
   );
-  const history: AIChatMessage[] = chat.messages
-    .filter((m) => !m.error && m.content.trim())
-    .map((m) => ({ role: m.role, content: m.content }));
+  const lastUserIdx = chat.messages.length - 1;
+  const history: AIChatMessage[] = [];
+  for (let i = 0; i < chat.messages.length; i++) {
+    const m = chat.messages[i];
+    if (m.error || !m.content.trim()) continue;
+    if (m.role === "user") {
+      history.push({
+        role: "user",
+        content: await expandUserMessageForAI(m, i === lastUserIdx),
+      });
+    } else {
+      history.push({ role: "assistant", content: m.content });
+    }
+  }
   const messages: AIChatMessage[] = [
     { role: "system", content: system },
     ...history,
