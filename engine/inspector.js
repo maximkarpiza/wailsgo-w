@@ -1816,6 +1816,75 @@
     return out;
   }
 
+  function fieldDisplayLabel(el) {
+    var s = "";
+    if (el.id) {
+      try {
+        var esc = window.CSS && CSS.escape ? CSS.escape(el.id) : el.id;
+        var lab = document.querySelector('label[for="' + esc + '"]');
+        if (lab) s = normText(lab.innerText || lab.textContent || "");
+      } catch (e) {}
+    }
+    if (!s) {
+      var wrap = el.closest ? el.closest("label") : null;
+      if (wrap) s = normText(wrap.innerText || wrap.textContent || "");
+    }
+    if (!s)
+      s = normText(
+        el.getAttribute("aria-label") || el.getAttribute("title") || "",
+      );
+    if (!s) s = normText(el.getAttribute("placeholder") || "");
+    if (!s)
+      s = normText(el.getAttribute("name") || el.getAttribute("id") || "");
+    return s.slice(0, 80);
+  }
+
+  function previewFields() {
+    var nodes;
+    try {
+      nodes = document.querySelectorAll(FILLABLE_SELECTOR);
+    } catch (e) {
+      return [];
+    }
+    var out = [];
+    var skipTypes = [
+      "hidden",
+      "checkbox",
+      "radio",
+      "range",
+      "color",
+      "file",
+      "image",
+      "submit",
+      "button",
+      "reset",
+    ];
+    for (var i = 0; i < nodes.length && out.length < 60; i++) {
+      var el = nodes[i];
+      if (isOwn(el) || !isVisible(el) || isDisabled(el)) continue;
+      var tag = tagOf(el);
+      var type = (el.getAttribute("type") || "").toLowerCase();
+      if (tag === "input" && skipTypes.indexOf(type) >= 0) continue;
+      var val = "";
+      if (tag === "input" || tag === "textarea" || tag === "select")
+        val = el.value != null ? String(el.value) : "";
+      else val = normText(el.innerText || el.textContent || "");
+      var secret = tag === "input" && type === "password";
+      out.push({
+        selector: buildSelector(el),
+        tag: tag,
+        id: el.id || "",
+        type: type,
+        label: fieldDisplayLabel(el),
+        placeholder: el.getAttribute("placeholder") || "",
+        value: secret ? "" : val,
+        secret: secret,
+        multiline: tag === "textarea" || el.isContentEditable,
+      });
+    }
+    return out;
+  }
+
   function previewSnapshot() {
     var els = interactiveElements(150, false);
     var elements = [];
@@ -1825,6 +1894,7 @@
       title: document.title,
       viewport: { width: window.innerWidth, height: window.innerHeight },
       elements: elements,
+      fields: previewFields(),
       dialogs: openDialogs(),
       maps: mapInfos(),
     };

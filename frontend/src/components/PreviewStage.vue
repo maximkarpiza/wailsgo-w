@@ -8,6 +8,7 @@ import {
   watch,
 } from "vue";
 import Icon from "./Icon.vue";
+import PreviewDataPanel from "./PreviewDataPanel.vue";
 import type { DisplayPanel } from "../types";
 import {
   state,
@@ -68,12 +69,20 @@ const zoomOptions = computed(() => {
   return Array.from(set).sort((a, b) => a - b);
 });
 
+const dataOpen = ref(false);
+
 const hintsOpen = computed({
   get: () => state.previewHintsOpen,
   set: (v: boolean) => {
     state.previewHintsOpen = v;
+    if (v) dataOpen.value = false;
   },
 });
+
+function toggleDataPanel() {
+  dataOpen.value = !dataOpen.value;
+  if (dataOpen.value) state.previewHintsOpen = false;
+}
 
 const displayProfile = computed(() => state.displayProfile);
 const panelsCount = computed(() => state.displayProfile?.panels?.length || 0);
@@ -418,10 +427,19 @@ function onHeightInput(e: Event) {
         </button>
 
         <button
+          class="icon-btn"
+          :class="{ active: dataOpen }"
+          title="Данные превью: ввести значения в поля приложения и нажать кнопки"
+          @click="toggleDataPanel"
+        >
+          <Icon name="sliders" :size="15" />
+        </button>
+
+        <button
           class="icon-btn hints-btn"
           :class="{ active: state.previewHintsOpen }"
           title="Подсказки проекта: панели, карты, диалоги и как их открыть"
-          @click="state.previewHintsOpen = !state.previewHintsOpen"
+          @click="hintsOpen = !hintsOpen"
         >
           <Icon name="lightbulb" :size="15" />
           <span v-if="panelsCount" class="hint-badge">{{ panelsCount }}</span>
@@ -458,6 +476,8 @@ function onHeightInput(e: Event) {
         </button>
       </div>
     </div>
+
+    <PreviewDataPanel v-if="dataOpen" @close="dataOpen = false" />
 
     <div v-if="state.previewHintsOpen" class="hints-pop">
       <div class="hints-head">
