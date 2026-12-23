@@ -208,6 +208,13 @@ func displayProjectFingerprint(info *project.ProjectInfo) string {
 		if err != nil || st.IsDir() {
 			return
 		}
+		name := filepath.Base(abs)
+		if name == ".wailsgo.vite.config.mts" ||
+			name == ".wailsstudio.vite.config.mts" ||
+			strings.Contains(name, ".vite.config.mts.timestamp-") ||
+			strings.HasSuffix(name, ".syso") {
+			return
+		}
 		rel, err := filepath.Rel(root, abs)
 		if err != nil {
 			return

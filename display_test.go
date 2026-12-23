@@ -254,6 +254,37 @@ func TestDisplayAnalysisAILoop(t *testing.T) {
 	}
 }
 
+func TestDisplayFingerprintIgnoresStudioTempConfig(t *testing.T) {
+	root := t.TempDir()
+	front := filepath.Join(root, "frontend")
+	if err := os.MkdirAll(filepath.Join(front, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		filepath.Join(root, "main.go"):         "package main\n",
+		filepath.Join(root, "go.mod"):          "module demo\n",
+		filepath.Join(front, "index.html"):     "<html></html>",
+		filepath.Join(front, "package.json"):   "{}",
+		filepath.Join(front, "src", "main.ts"): "console.log(1);",
+	}
+	for p, content := range files {
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	info := &project.ProjectInfo{Path: root, FrontendDir: "frontend"}
+	fp1 := displayProjectFingerprint(info)
+	_ = os.WriteFile(filepath.Join(front, ".wailsgo.vite.config.mts"), []byte("export default { server: { port: 1234 } }"), 0o644)
+	_ = os.WriteFile(filepath.Join(front, ".wailsgo.vite.config.mts.timestamp-1.mjs"), []byte("temp"), 0o644)
+	if fp2 := displayProjectFingerprint(info); fp2 != fp1 {
+		t.Fatalf("studio temp config changed fingerprint: %s != %s", fp1, fp2)
+	}
+	_ = os.WriteFile(filepath.Join(front, "src", "main.ts"), []byte("console.log(2);"), 0o644)
+	if fp3 := displayProjectFingerprint(info); fp3 == fp1 {
+		t.Fatalf("source change must change fingerprint")
+	}
+}
+
 func TestDisplayAnalysisFinalizesAfterToolLoop(t *testing.T) {
 	root := t.TempDir()
 	var mu sync.Mutex
