@@ -21,6 +21,7 @@ export type {
     DisplayPanel,
     DisplayProfile,
     DisplayProfileStart,
+    DisplayStep,
     EditRequest,
     EditResponse,
     GoFileContent,

@@ -15,6 +15,7 @@ import type {
   DisplayPanel,
   DisplayProfile,
   DisplayProfileEvent,
+  DisplayStep,
   EditRequest,
   EditResponse,
   ElementInfo,
@@ -569,10 +570,81 @@ export async function previewFill(args: {
   return data;
 }
 
-export async function openPanelHint(panel: DisplayPanel) {
+function waitMs(ms: number) {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+async function previewTargetAvailable(
+  selector?: string,
+  text?: string,
+): Promise<boolean> {
+  if (!selector && !text) return false;
+  try {
+    const res = await requestFromPreview<{ found?: boolean }>(
+      "previewProbe",
+      { selector: selector || undefined, text: text || undefined },
+      2500,
+    );
+    return !!res?.found;
+  } catch {
+    return false;
+  }
+}
+
+export async function closePreviewDialogs(): Promise<string[]> {
+  if (!state.session) return [];
+  try {
+    const res = await requestFromPreview<{ closed?: string[] }>(
+      "previewCloseDialogs",
+      {},
+      2500,
+    );
+    return Array.isArray(res?.closed) ? res.closed : [];
+  } catch {
+    return [];
+  }
+}
+
+async function softReturnHome(): Promise<boolean> {
+  await closePreviewDialogs();
+  try {
+    const snap = await previewSnapshot();
+    const els: any[] = Array.isArray(snap?.elements) ? snap.elements : [];
+    const re = /(вернуться|назад|к работе|на главную|выйти)/i;
+    const btn = els.find(
+      (e) =>
+        e &&
+        e.selector &&
+        (e.tag === "button" || e.tag === "a" || e.role === "button") &&
+        re.test(String(e.text || "")),
+    );
+    if (!btn) return false;
+    await previewClick({ selector: btn.selector });
+    await waitMs(250);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function panelHintSteps(panel: DisplayPanel): DisplayStep[] {
+  const steps = (panel.steps || []).filter(
+    (s) => s && ((s.clickSelector || "").trim() || (s.clickText || "").trim()),
+  );
+  if (steps.length) return steps;
   const selector = (panel.clickSelector || "").trim();
   const text = (panel.clickText || "").trim();
-  if (!selector && !text) {
+  if (selector || text) {
+    return [
+      { clickSelector: selector || undefined, clickText: text || undefined },
+    ];
+  }
+  return [];
+}
+
+export async function openPanelHint(panel: DisplayPanel) {
+  const steps = panelHintSteps(panel);
+  if (!steps.length) {
     pushToast(
       "info",
       panel.howToOpen ||
@@ -581,24 +653,86 @@ export async function openPanelHint(panel: DisplayPanel) {
     );
     return false;
   }
+  if (!state.session) {
+    pushToast("warning", "Превью не запущено");
+    return false;
+  }
   try {
-    const res = await previewClick({
-      selector: selector || undefined,
-      text: text || undefined,
-    });
-    const dialogs = Array.isArray(res?.dialogs) ? res.dialogs.length : 0;
+    const closed = await closePreviewDialogs();
+    if (closed.length) await waitMs(150);
+    let lastRes: any = null;
+    const finalSel = (panel.clickSelector || "").trim();
+    const finalText = (panel.clickText || "").trim();
+    const directAvailable =
+      finalSel || finalText
+        ? await previewTargetAvailable(
+            finalSel || undefined,
+            finalText || undefined,
+          )
+        : false;
+    if (directAvailable) {
+      lastRes = await previewClick({
+        selector: finalSel || undefined,
+        text: finalText || undefined,
+      });
+      await waitMs(200);
+    } else {
+      for (let i = 0; i < steps.length; i++) {
+        const st = steps[i];
+        const sel = (st.clickSelector || "").trim();
+        const txt = (st.clickText || "").trim();
+        const label = txt || sel;
+        if (st.optional) {
+          const avail = await previewTargetAvailable(
+            sel || undefined,
+            txt || undefined,
+          );
+          if (!avail) continue;
+        }
+        try {
+          lastRes = await previewClick({
+            selector: sel || undefined,
+            text: txt || undefined,
+          });
+        } catch (e) {
+          if (st.optional) continue;
+          let retried = false;
+          if (await softReturnHome()) {
+            try {
+              lastRes = await previewClick({
+                selector: sel || undefined,
+                text: txt || undefined,
+              });
+              retried = true;
+            } catch {
+              retried = false;
+            }
+          }
+          if (!retried) {
+            throw new Error(
+              `шаг ${i + 1}${label ? ` («${label}») ` : " "}: ${errText(e)}`,
+            );
+          }
+        }
+        await waitMs(260);
+      }
+    }
+    const dialogs = Array.isArray(lastRes?.dialogs)
+      ? lastRes.dialogs.length
+      : 0;
     state.lastStatus = `Открыто: ${panel.name}`;
     pushToast(
       "success",
-      `Клик в превью: ${panel.name}${dialogs ? ` (открыто диалогов: ${dialogs})` : ""}`,
+      `Открыто в превью: ${panel.name}${dialogs ? ` (открыто диалогов: ${dialogs})` : ""}`,
       3500,
     );
     return true;
   } catch (e) {
+    const hint = (panel.howToOpen || "").trim();
     pushToast(
       "error",
-      `Не удалось открыть «${panel.name}»: ${errText(e)}`,
-      6500,
+      `Не удалось открыть «${panel.name}»: ${errText(e)}${hint ? " — " + hint.slice(0, 260) : ""}`,
+      9000,
     );
     return false;
   }

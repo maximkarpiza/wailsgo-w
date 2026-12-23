@@ -95,10 +95,12 @@ export interface DisplayPanel {
     "howToOpen"?: string;
     "clickText"?: string;
     "clickSelector"?: string;
+    "steps"?: DisplayStep[] | null;
     "initiallyVisible"?: boolean;
 }
 
 export interface DisplayProfile {
+    "schema"?: number;
     "projectPath"?: string;
     "fingerprint"?: string;
     "generatedAt"?: number;
@@ -117,6 +119,12 @@ export interface DisplayProfile {
 
 export interface DisplayProfileStart {
     "id": string;
+}
+
+export interface DisplayStep {
+    "clickText"?: string;
+    "clickSelector"?: string;
+    "optional"?: boolean;
 }
 
 export interface EditRequest {

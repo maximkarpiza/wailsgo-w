@@ -103,12 +103,19 @@ export interface AIConfig {
   oauth?: AIOAuth | null;
 }
 
+export interface DisplayStep {
+  clickText?: string;
+  clickSelector?: string;
+  optional?: boolean;
+}
+
 export interface DisplayPanel {
   name: string;
   kind?: string;
   howToOpen?: string;
   clickText?: string;
   clickSelector?: string;
+  steps?: DisplayStep[];
   initiallyVisible?: boolean;
 }
 

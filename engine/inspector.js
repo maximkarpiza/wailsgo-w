@@ -2206,6 +2206,44 @@
       if (d.type === "previewSnapshot") {
         return respond(d.requestId, true, previewSnapshot());
       }
+      if (d.type === "previewProbe") {
+        var probeSel = typeof d.selector === "string" ? d.selector.trim() : "";
+        var probeText = d.text != null ? String(d.text) : "";
+        var probeEl = null;
+        if (probeSel) {
+          var probeFound = findBySelector(probeSel);
+          if (probeFound && !probeFound.bad) probeEl = probeFound;
+        }
+        if (!probeEl && probeText.trim()) {
+          probeEl = pickByText(
+            interactiveElements(0, true),
+            clickLabels,
+            probeText,
+            d.index,
+          );
+        }
+        return respond(d.requestId, true, {
+          found: !!probeEl,
+          target: probeEl ? targetInfo(probeEl) : null,
+        });
+      }
+      if (d.type === "previewCloseDialogs") {
+        var closed = [];
+        var openDlgs = document.querySelectorAll("dialog[open]");
+        for (var di = 0; di < openDlgs.length; di++) {
+          var dlg = openDlgs[di];
+          if (isOwn(dlg)) continue;
+          closed.push(dlg.id || "dialog");
+          try {
+            dlg.close();
+          } catch (e) {
+            try {
+              dlg.removeAttribute("open");
+            } catch (e2) {}
+          }
+        }
+        return respond(d.requestId, true, { closed: closed });
+      }
       if (d.type === "previewClick") {
         return handlePreviewClick(d);
       }
@@ -2272,7 +2310,9 @@
       d.type === "runAudits" ||
       d.type === "previewSnapshot" ||
       d.type === "previewClick" ||
-      d.type === "previewFill"
+      d.type === "previewFill" ||
+      d.type === "previewProbe" ||
+      d.type === "previewCloseDialogs"
     ) {
       handleRequest(d);
       return;

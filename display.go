@@ -17,13 +17,20 @@ import (
 	"wailsgo/internal/project"
 )
 
+type DisplayStep struct {
+	ClickText     string `json:"clickText,omitempty"`
+	ClickSelector string `json:"clickSelector,omitempty"`
+	Optional      bool   `json:"optional,omitempty"`
+}
+
 type DisplayPanel struct {
-	Name             string `json:"name"`
-	Kind             string `json:"kind,omitempty"` // panel | dialog | map | popup | screen
-	HowToOpen        string `json:"howToOpen,omitempty"`
-	ClickText        string `json:"clickText,omitempty"`
-	ClickSelector    string `json:"clickSelector,omitempty"`
-	InitiallyVisible bool   `json:"initiallyVisible,omitempty"`
+	Name             string        `json:"name"`
+	Kind             string        `json:"kind,omitempty"` // panel | dialog | map | popup | screen
+	HowToOpen        string        `json:"howToOpen,omitempty"`
+	ClickText        string        `json:"clickText,omitempty"`
+	ClickSelector    string        `json:"clickSelector,omitempty"`
+	Steps            []DisplayStep `json:"steps,omitempty"`
+	InitiallyVisible bool          `json:"initiallyVisible,omitempty"`
 }
 
 type DisplayBreakpoint struct {
@@ -31,7 +38,10 @@ type DisplayBreakpoint struct {
 	Note     string `json:"note,omitempty"`
 }
 
+const displayProfileSchema = 2
+
 type DisplayProfile struct {
+	Schema       int                 `json:"schema,omitempty"`
 	ProjectPath  string              `json:"projectPath,omitempty"`
 	Fingerprint  string              `json:"fingerprint,omitempty"`
 	GeneratedAt  int64               `json:"generatedAt,omitempty"`
@@ -71,7 +81,7 @@ const displayAnalysisSystemPrompt = `Ты анализируешь Wails-про�
   "zoom": 100, "fit": false,
   "startScreen": "/",
   "breakpoints": [{"maxWidth": 768, "note": "..."}],
-  "panels": [{"name": "...", "kind": "panel|dialog|map|popup|screen", "howToOpen": "...", "clickText": "...", "clickSelector": "...", "initiallyVisible": false}],
+  "panels": [{"name": "...", "kind": "panel|dialog|map|popup|screen", "howToOpen": "...", "clickText": "...", "clickSelector": "...", "steps": [{"clickText": "...", "clickSelector": "...", "optional": false}], "initiallyVisible": false}],
   "notes": ["..."]
 }
 Правила:
@@ -79,7 +89,8 @@ const displayAnalysisSystemPrompt = `Ты анализируешь Wails-про�
 - windowWidth/windowHeight — реальные размеры главного окна из main.go. Сканер проекта мог показать дефолт 1024x768; если размеры заданы переменными или функцией (например windowSize), проверь main.go и хелперы и возьми настоящие значения.
 - breakpoints — из CSS media queries, которые реально влияют на раскладку.
 - panels — скрытые и всплывающие панели, диалоги, карты, вкладки: name, kind (panel|dialog|map|popup|screen), howToOpen (как пользователь открывает), clickText (видимый текст/подпись/aria-label/title кнопки), clickSelector (реальный CSS-селектор), initiallyVisible. Для скрытой панели без кнопки опиши в howToOpen, как её открыть.
-- clickText и clickSelector должны ссылаться только на реально существующие в проекте тексты и селекторы.`
+- steps — последовательность кликов ОТ СТАРТОВОГО ЭКРАНА, чтобы открыть панель/диалог/вкладку. Если панель открывается одной кнопкой — достаточно одного шага или можно не указывать steps (тогда используется clickText/clickSelector). Если для открытия нужно сначала открыть другой экран/вкладку/диалог — перечисли все шаги по порядку (например: [{clickText:"Настройки",clickSelector:"#open-settings"},{clickText:"Уточнения и синонимы",clickSelector:".tab[data-tab=\"synonyms\"]"}]). Шаги, которые нужны только для закрытия/возврата и могут отсутствовать, помечай optional: true. Для шагов нужны реальные видимые тексты или CSS-селекторы из проекта.
+- clickText, clickSelector и steps должны ссылаться только на реально существующие в проекте тексты и селекторы.`
 
 var aiReadOnlyToolNames = map[string]bool{
 	"read_file":    true,
@@ -275,7 +286,7 @@ func displayCachedProfile(info *project.ProjectInfo, fingerprint string) *Displa
 	if err != nil || p == nil {
 		return nil
 	}
-	if p.Fingerprint == "" || p.Fingerprint != fingerprint {
+	if p.Fingerprint == "" || p.Fingerprint != fingerprint || p.Schema != displayProfileSchema {
 		return nil
 	}
 	return p
@@ -382,6 +393,7 @@ func (s *StudioService) runDisplayAnalysis(ctx context.Context, cancel context.C
 		s.emitDisplayProfile(DisplayProfileEvent{ID: id, State: "error", Error: msg})
 		return
 	}
+	p.Schema = displayProfileSchema
 	p.ProjectPath = info.Path
 	p.Fingerprint = fingerprint
 	p.GeneratedAt = time.Now().UnixMilli()
@@ -659,6 +671,23 @@ func sanitizeDisplayProfile(p *DisplayProfile) {
 			sel = ""
 		}
 		pn.ClickSelector = displayClipRunes(sel, 200)
+		var steps []DisplayStep
+		for _, st := range pn.Steps {
+			st.ClickText = displayClipRunes(st.ClickText, 80)
+			sel := strings.TrimSpace(st.ClickSelector)
+			if strings.ContainsAny(sel, "\r\n") {
+				sel = ""
+			}
+			st.ClickSelector = displayClipRunes(sel, 200)
+			if st.ClickText == "" && st.ClickSelector == "" {
+				continue
+			}
+			steps = append(steps, st)
+			if len(steps) >= 8 {
+				break
+			}
+		}
+		pn.Steps = steps
 		panels = append(panels, pn)
 		if len(panels) >= 24 {
 			break
