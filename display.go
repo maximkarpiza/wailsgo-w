@@ -75,6 +75,7 @@ const displayAnalysisSystemPrompt = `Ты анализируешь Wails-про�
   "notes": ["..."]
 }
 Правила:
+- Не трать много раундов на исследование: обычно достаточно 2–4 вызовов инструментов (main.go, index.html/стили/логика). Как только данных достаточно — сразу верни итоговый JSON без вызовов инструментов.
 - windowWidth/windowHeight — реальные размеры главного окна из main.go. Сканер проекта мог показать дефолт 1024x768; если размеры заданы переменными или функцией (например windowSize), проверь main.go и хелперы и возьми настоящие значения.
 - breakpoints — из CSS media queries, которые реально влияют на раскладку.
 - panels — скрытые и всплывающие панели, диалоги, карты, вкладки: name, kind (panel|dialog|map|popup|screen), howToOpen (как пользователь открывает), clickText (видимый текст/подпись/aria-label/title кнопки), clickSelector (реальный CSS-селектор), initiallyVisible. Для скрытой панели без кнопки опиши в howToOpen, как её открыть.
@@ -317,7 +318,7 @@ func (s *StudioService) AnalyzeDisplayProfile(force bool) (*DisplayProfileStart,
 			return &DisplayProfileStart{ID: "cached"}, nil
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	s.displayMu.Lock()
 	if s.displayCancel != nil {
 		s.displayCancel()
@@ -373,7 +374,7 @@ func (s *StudioService) runDisplayAnalysis(ctx context.Context, cancel context.C
 		msg := err.Error()
 		if ctx.Err() != nil {
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				msg = "анализ проекта не завершён за 60 с"
+				msg = "анализ проекта не завершён за 120 с"
 			} else {
 				msg = "анализ отменён"
 			}
@@ -438,10 +439,17 @@ func (s *StudioService) analyzeDisplayProfileWithAI(ctx context.Context, id stri
 	useTools := true
 	useReasoning := cfg.ReasoningEffort != "" && cfg.ReasoningEffort != "auto"
 	finalText := ""
-	for round := 0; round < 10; round++ {
+	lastText := ""
+	const maxRounds = 5
+	for round := 0; round < maxRounds; round++ {
 		effort := ""
 		if useReasoning {
+			// The analysis is a bounded, schema-driven task: lower reasoning
+			// keeps the whole run comfortably within the timeout.
 			effort = cfg.ReasoningEffort
+			if effort == "high" || effort == "medium" {
+				effort = "low"
+			}
 		}
 		text, calls, err, toolsUnsupported, reasoningUnsupported := s.aiStreamRoundWithTools(ctx, id, cfg, token, orgID, "display", messages, useTools, tools, effort)
 		if err != nil {
@@ -460,7 +468,14 @@ func (s *StudioService) analyzeDisplayProfileWithAI(ctx context.Context, id stri
 			round--
 			continue
 		}
+		if strings.TrimSpace(text) != "" {
+			lastText = text
+		}
 		if len(calls) == 0 {
+			finalText = text
+			break
+		}
+		if p, perr := parseDisplayProfileJSON(text); perr == nil && displayProfileHasData(p) {
 			finalText = text
 			break
 		}
@@ -498,15 +513,62 @@ func (s *StudioService) analyzeDisplayProfileWithAI(ctx context.Context, id stri
 			})
 		}
 	}
+	// The model may still be calling tools when the round budget runs out (or
+	// return an empty answer): ask for the final JSON once, without tools.
+	if strings.TrimSpace(finalText) == "" {
+		messages = append(messages, map[string]any{
+			"role":    "user",
+			"content": "Инструменты больше недоступны. Верни ТОЛЬКО итоговый JSON-объект профиля отображения по схеме из системного сообщения — без markdown, без пояснений и без вызовов инструментов.",
+		})
+		text, _, err, _, _ := s.aiStreamRoundWithTools(ctx, id, cfg, token, orgID, "display", messages, false, nil, "")
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, err
+		}
+		if strings.TrimSpace(text) != "" {
+			finalText = text
+		} else {
+			finalText = lastText
+		}
+	}
 	if strings.TrimSpace(finalText) == "" {
 		return nil, errors.New("ИИ не вернул профиль отображения")
 	}
 	p, err := parseDisplayProfileJSON(finalText)
 	if err != nil {
-		return nil, err
+		if strings.TrimSpace(lastText) != "" && lastText != finalText {
+			if p2, err2 := parseDisplayProfileJSON(lastText); err2 == nil {
+				p, err = p2, nil
+			}
+		}
+		if err != nil {
+			// One more attempt: point out the format error and ask for pure JSON.
+			messages = append(messages,
+				map[string]any{"role": "assistant", "content": finalText},
+				map[string]any{"role": "user", "content": "Ответ не является корректным JSON-объектом профиля (" + err.Error() + "). Верни ТОЛЬКО JSON-объект по схеме из системного сообщения, без markdown и пояснений."},
+			)
+			text2, _, err2, _, _ := s.aiStreamRoundWithTools(ctx, id, cfg, token, orgID, "display", messages, false, nil, "")
+			if err2 != nil {
+				return nil, err
+			}
+			p2, perr := parseDisplayProfileJSON(text2)
+			if perr != nil {
+				return nil, perr
+			}
+			p = p2
+		}
 	}
 	sanitizeDisplayProfile(p)
 	return p, nil
+}
+
+func displayProfileHasData(p *DisplayProfile) bool {
+	if p == nil {
+		return false
+	}
+	return p.Summary != "" || p.WindowWidth > 0 || len(p.Panels) > 0 || len(p.Breakpoints) > 0 || len(p.Notes) > 0 || p.StartScreen != ""
 }
 
 func parseDisplayProfileJSON(text string) (*DisplayProfile, error) {

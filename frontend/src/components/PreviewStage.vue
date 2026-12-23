@@ -32,44 +32,41 @@ import {
 
 const ZOOMS = [25, 33, 40, 50, 67, 75, 90, 100, 110, 125, 150];
 
-const fitMode = ref(false);
+const fitMode = ref(true);
 const canvasEl = ref<HTMLElement | null>(null);
 let canvasRO: ResizeObserver | null = null;
 
-function applyFit() {
+function fitZoomPercent(): number {
   const el = canvasEl.value;
-  if (!el) return;
-  const pad = 64;
-  const availW = Math.max(200, el.clientWidth - pad);
-  const availH = Math.max(200, el.clientHeight - pad);
-  const z = state.zoom / 100;
-  state.viewportW = Math.max(200, Math.floor(availW / z));
-  state.viewportH = Math.max(200, Math.floor(availH / z));
-  state.deviceId = "custom";
-}
-
-function toggleFit() {
-  fitMode.value = !fitMode.value;
-  if (fitMode.value) applyFit();
-}
-
-function autoZoomToCanvas() {
-  const el = canvasEl.value;
-  if (!el) return;
+  if (!el) return state.zoom || 100;
   const availW = Math.max(120, el.clientWidth - 40);
   const availH = Math.max(120, el.clientHeight - 44);
   const w = Math.max(200, state.viewportW);
   const h = Math.max(200, state.viewportH);
-  let best = ZOOMS[0];
-  for (const z of ZOOMS) {
-    if ((w * z) / 100 <= availW && (h * z) / 100 <= availH) best = z;
-  }
-  if (best === ZOOMS[0] && (w * best) / 100 > availW) {
-    best = Math.max(20, Math.floor((availW / w) * 100));
-  }
-  fitMode.value = false;
-  state.zoom = best;
+  const pct = Math.floor(Math.min(availW / w, availH / h) * 100);
+  return Math.max(10, Math.min(100, pct));
 }
+
+function applyFitZoom() {
+  if (!canvasEl.value) return;
+  const pct = fitZoomPercent();
+  if (state.zoom !== pct) state.zoom = pct;
+}
+
+function toggleFit() {
+  fitMode.value = !fitMode.value;
+  if (fitMode.value) applyFitZoom();
+}
+
+const zoomSelectValue = computed(() =>
+  fitMode.value ? "fit" : String(state.zoom),
+);
+
+const zoomOptions = computed(() => {
+  const set = new Set<number>(ZOOMS);
+  if (state.zoom > 0) set.add(state.zoom);
+  return Array.from(set).sort((a, b) => a - b);
+});
 
 const hintsOpen = computed({
   get: () => state.previewHintsOpen,
@@ -97,34 +94,38 @@ function rerunAnalysis() {
 }
 
 watch(
-  () => state.zoom,
-  () => {
-    if (fitMode.value) applyFit();
-  },
-);
-
-watch(
   () => state.zoomFitTick,
   () => {
-    void nextTick(() => autoZoomToCanvas());
+    fitMode.value = true;
+    void nextTick(() => applyFitZoom());
   },
 );
 
 watch(
   () => state.session?.url || "",
   (url) => {
-    if (url) void nextTick(() => autoZoomToCanvas());
+    if (url) {
+      fitMode.value = true;
+      void nextTick(() => applyFitZoom());
+    }
   },
 );
+
+watch([() => state.viewportW, () => state.viewportH], () => {
+  if (fitMode.value) void nextTick(() => applyFitZoom());
+});
 
 onMounted(() => {
   if (canvasEl.value && typeof ResizeObserver !== "undefined") {
     canvasRO = new ResizeObserver(() => {
-      if (fitMode.value) applyFit();
+      if (fitMode.value) applyFitZoom();
     });
     canvasRO.observe(canvasEl.value);
   }
-  if (state.session) void nextTick(() => autoZoomToCanvas());
+  if (state.session) {
+    fitMode.value = true;
+    void nextTick(() => applyFitZoom());
+  }
 });
 
 onBeforeUnmount(() => {
@@ -132,7 +133,6 @@ onBeforeUnmount(() => {
 });
 
 function swapViewport() {
-  fitMode.value = false;
   const w = state.viewportW;
   state.viewportW = state.viewportH;
   state.viewportH = w;
@@ -211,12 +211,39 @@ function setIframe(el: any) {
 }
 
 function onPresetChange(e: Event) {
-  fitMode.value = false;
   applyPreset((e.target as HTMLSelectElement).value);
 }
 
 function onZoomChange(e: Event) {
-  state.zoom = Number((e.target as HTMLSelectElement).value) || 100;
+  const v = (e.target as HTMLSelectElement).value;
+  if (v === "fit") {
+    fitMode.value = true;
+    applyFitZoom();
+    return;
+  }
+  fitMode.value = false;
+  const next = Number(v) || 100;
+  if (next === state.zoom) return;
+  const sc = canvasEl.value;
+  const cx =
+    sc && sc.scrollWidth > sc.clientWidth
+      ? (sc.scrollLeft + sc.clientWidth / 2) / sc.scrollWidth
+      : 0.5;
+  const cy =
+    sc && sc.scrollHeight > sc.clientHeight
+      ? (sc.scrollTop + sc.clientHeight / 2) / sc.scrollHeight
+      : 0.5;
+  state.zoom = next;
+  void nextTick(() => {
+    const el = canvasEl.value;
+    if (!el) return;
+    if (el.scrollWidth > el.clientWidth) {
+      el.scrollLeft = Math.max(0, cx * el.scrollWidth - el.clientWidth / 2);
+    }
+    if (el.scrollHeight > el.clientHeight) {
+      el.scrollTop = Math.max(0, cy * el.scrollHeight - el.clientHeight / 2);
+    }
+  });
 }
 
 function onWindowChange(e: Event) {
@@ -224,7 +251,6 @@ function onWindowChange(e: Event) {
 }
 
 function onWidthInput(e: Event) {
-  fitMode.value = false;
   setViewportSize(
     Number((e.target as HTMLInputElement).value) || state.viewportW,
     state.viewportH,
@@ -232,7 +258,6 @@ function onWidthInput(e: Event) {
 }
 
 function onHeightInput(e: Event) {
-  fitMode.value = false;
   setViewportSize(
     state.viewportW,
     Number((e.target as HTMLInputElement).value) || state.viewportH,
@@ -356,17 +381,20 @@ function onHeightInput(e: Event) {
 
         <select
           class="select zoom-select"
-          :value="state.zoom"
-          title="Масштаб"
+          :value="zoomSelectValue"
+          title="Масштаб превью (окно при этом не меняет размер)"
           @change="onZoomChange"
         >
-          <option v-for="z in ZOOMS" :key="z" :value="z">{{ z }}%</option>
+          <option value="fit">По размеру</option>
+          <option v-for="z in zoomOptions" :key="z" :value="String(z)">
+            {{ z }}%
+          </option>
         </select>
 
         <button
           class="icon-btn"
           :class="{ active: fitMode }"
-          title="Fit to Canvas — подогнать размер превью под холст"
+          title="Вписать окно в холст — подобрать масштаб под размер панели"
           @click="toggleFit"
         >
           <Icon name="maximize" :size="15" />
@@ -746,7 +774,7 @@ function onHeightInput(e: Event) {
 }
 
 .zoom-select {
-  width: 74px;
+  width: 92px;
 }
 
 .dim {
@@ -896,6 +924,9 @@ function onHeightInput(e: Event) {
 }
 
 .device {
+  position: absolute;
+  top: 0;
+  left: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;

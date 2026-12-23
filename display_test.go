@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -250,6 +251,67 @@ func TestDisplayAnalysisAILoop(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "replace_in_file") {
 		t.Fatalf("analysis request must expose only read-only tools")
+	}
+}
+
+func TestDisplayAnalysisFinalizesAfterToolLoop(t *testing.T) {
+	root := t.TempDir()
+	var mu sync.Mutex
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		requests++
+		n := requests
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if _, hasTools := body["tools"]; hasTools {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{
+					"message": map[string]any{
+						"content": "",
+						"tool_calls": []map[string]any{{
+							"id":   fmt.Sprintf("call_%d", n),
+							"type": "function",
+							"function": map[string]any{
+								"name":      "project_info",
+								"arguments": "{}",
+							},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]any{
+					"content": `{"summary":"Готово","windowWidth":1340,"windowHeight":900,"panels":[{"name":"Карта","kind":"map","clickText":"Карта"}]}`,
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	svc := NewStudioService()
+	info := &project.ProjectInfo{Path: root, FrontendDir: "frontend", Name: "demo"}
+	svc.info = info
+	cfg := AIConfig{Provider: aiProviderCustom, BaseURL: srv.URL, APIKey: "k", Model: "m", ReasoningEffort: "auto"}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	p, err := svc.analyzeDisplayProfileWithAI(ctx, "display-loop", cfg, "k", "", info)
+	if err != nil {
+		t.Fatalf("analyze: %v", err)
+	}
+	if p.WindowWidth != 1340 || p.WindowHeight != 900 || len(p.Panels) != 1 || p.Summary != "Готово" {
+		t.Fatalf("profile = %+v", p)
+	}
+	mu.Lock()
+	n := requests
+	mu.Unlock()
+	if n != 6 {
+		t.Fatalf("requests = %d, want 6 (5 tool rounds + final no-tools round)", n)
 	}
 }
 
