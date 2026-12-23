@@ -792,6 +792,22 @@ export async function prepareDisplayProfile() {
   state.displayPromptOpen = false;
   state.displayStatus = "idle";
   if (!state.project) return;
+  try {
+    const cached =
+      (await StudioService.GetDisplayProfile()) as DisplayProfile | null;
+    if (
+      cached &&
+      (cached.windowWidth ||
+        cached.summary ||
+        cached.startScreen ||
+        cached.panels?.length)
+    ) {
+      applyDisplayProfile(cached, true);
+      return;
+    }
+  } catch {
+    /* ignore */
+  }
   if (!state.aiConfig) {
     try {
       await loadAIConfig();
