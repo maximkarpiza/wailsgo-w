@@ -339,7 +339,7 @@ function onHeightInput(e: Event) {
           <button
             class="seg-btn"
             :class="{ active: state.mode === 'select' }"
-            title="Клик по элементу выбирает его"
+            title="Выбор элемента: клик выбирает его для правки и вставляет ссылку в сообщение ИИ"
             @click="setMode('select')"
           >
             Выбор
@@ -347,7 +347,7 @@ function onHeightInput(e: Event) {
           <button
             class="seg-btn"
             :class="{ active: state.mode === 'interact' }"
-            title="Клики и ввод уходят в приложение"
+            title="Взаимодействие: клики и ввод работают как в приложении — нажать кнопку, открыть карту или диалог"
             @click="setMode('interact')"
           >
             Взаимодействие

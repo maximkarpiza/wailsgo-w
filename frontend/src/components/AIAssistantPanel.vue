@@ -1253,7 +1253,8 @@ onBeforeUnmount(() => {
       </div>
       <div v-if="composerArmed" class="ai-mention-hint">
         <Icon name="lightbulb" :size="10" />
-        Клик по элементу в превью или дереве — вставить ссылку в сообщение
+        Режим «Выбор»: клик по элементу в превью или дереве — вставить ссылку в
+        сообщение
       </div>
       <div class="row ai-composer-actions">
         <span class="ai-skill-hint">{{ activeSkill.title }}</span>
