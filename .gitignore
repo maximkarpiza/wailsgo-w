@@ -1,0 +1,14 @@
+.task
+.wails
+bin
+/wailsgo.exe
+*.syso
+frontend/dist
+frontend/node_modules
+engine/node_modules
+vendor-assets/node_modules
+frontend/.wailsgo.vite.config.mts
+frontend/.wailsgo.vite.config.mts.timestamp-*
+.env
+.env.*
+*.log

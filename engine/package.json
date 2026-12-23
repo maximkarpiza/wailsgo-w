@@ -1,0 +1,13 @@
+{
+  "name": "wails-studio-engine",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "dependencies": {
+    "@babel/parser": "^7.28.5",
+    "@vue/compiler-sfc": "^3.5.24",
+    "magic-string": "^0.30.21",
+    "parse5": "^7.3.0",
+    "postcss": "^8.5.35"
+  }
+}

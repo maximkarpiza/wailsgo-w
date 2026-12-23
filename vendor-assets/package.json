@@ -1,0 +1,8 @@
+{
+  "name": "studio-vendor-assets",
+  "private": true,
+  "dependencies": {
+    "bootstrap": "5.3.9",
+    "@awesome.me/webawesome": "^3.16.0"
+  }
+}
